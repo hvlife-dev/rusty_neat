@@ -1,6 +1,6 @@
 [package]
 name = "rusty_neat"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2024"
 description = "Pretty good NEAT implementation"
 readme = "README.md"
@@ -12,22 +12,21 @@ categories = ["mathematics"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-rayon = "^1.11"
-itertools = "^0.14"
+rayon = "^1.12"
+itertools = "^0.15"
+rustc-hash = "^2.1"
 
 rand = "^0.10"
 rand_distr = "^0.6"
 
-serde_with = "^3.16"
 serde = { version = "^1.0", features = ["derive"] }
-toml = "^1.0"
+toml = "^1.2"
 
-simplesvg = { version = "^0.4", optional = true }
-usvg = { version = "^0.37", optional = true }
-nsvg = { version = "^0.5", optional = true }
+resvg = { version = "^0.51", optional = true }
+image = { version = "^0.25", default-features = false, features = ["png", "jpeg"], optional = true }
 
 [features]
-visu = ["dep:simplesvg", "dep:usvg", "dep:nsvg"]
+visu = ["dep:resvg", "dep:image"]
 
 [package.metadata.docs.rs]
 all-features = true

@@ -3,48 +3,29 @@
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue)](https://github.com/HVisMyLife/rusty_neat/blob/master/LICENSE.md)
 [![crates.io](https://img.shields.io/crates/v/rusty_neat.svg)](https://docs.rs/crate/rusty_neat/latest)
 
-Library for handling Neuroevolution of augmenting topologies.
+Fast neuroevolution of augmenting topologies (NEAT) with multi-timescale memory, gated state latches, and optional neuromodulated Hebbian plasticity.
 
-It may not be exact implementation of that alghoritm, but it's simple, fast, and easy to use.
-
-Innovation numers aren't generation-specific, I'm using a global look-up hashmap, so if two connections "look" the same, they have also the same number. I'm not a big fan of approach from original paper, because in my test cases innovations were exploding. Moreover, continous variant is borderline impossible to achieve without at least some modifications.
+Innovation numbers aren't generation-specific; a global lookup map assigns consistent innovation IDs to matching `(from, to, recurrent)` edges, keeping both intermittent and continuous evolution compact and stable.
 
 ## Network visual representation 
-Image generation is behind "visu" feature, type is derived from path (svg, png, jpg).
-Blue connections are recurrent, thickness represents weight, and node 0 is a bias. Gating visualisation is something that I want to add, but I'm open to suggestions how to display it.
+Image generation is behind the `"visu"` feature (`svg`, `png`, `jpg` derived from path extension):
+- Red connections: feedforward, Blue: recurrent, Purple: plastic (`plasticity != 0`).
+- Cyan outer ring on a node: leaky integrator (`alpha < 1.0`).
+- Gold outer ring + gold link: GRU-lite gated state latch (`mem_gater`).
+- Green link: multiplicative connection gater (`gater`); Magenta link: neuromodulator (`modulator`).
+- Node `0` is bias.
 ![.](https://github.com/HVisMyLife/rusty_neat/blob/master/data/nn.png)
 
-## What it does?
-In short, you start by creating input and output nodes, without any connections, etc. 
-Then, through randomly evolving, there are added intermediate nodes and connections, which characteristics are randomly changed.
-
 ## Features
-- Evolution based on speciation and crossovers. 
-- Each connection has an optional gating node. 
-- Two handlers, one for generation-based enviroments, and second for more continous work, eg networks generate offspring on-the-run.
-- Pruning (swichable): each mutation instead of expanding network, removes either node or connection (ratio is settable) in a non-destructive manner.
-- Expandable I/O topology. It allows to train network on simplest possible set of inputs, and then gradually expand it's abilities.
-- Network is divided in layers based on feedforward connections, which allows for quicker stabilisation time than in original neat. Solely recurrent nodes are placed in the same layer as closest "normal" node. It is kinda arbitrary, but due to chaotic neat nature (there is no cycle-prevention) it's impossible to work-out perfect calculation order.
-- Network post-processing, used on evolved network to simplify it (in-progress)
+- **Compiled zero-allocation forward schedule**: contiguous node/edge arrays compiled into CSR layers for high-throughput evaluation.
+- **Short & long-term memory**:
+  - **Multi-timescale leaky nodes** (`node.alpha` in `[0.001, 1.0]`): per-node evolvable time constants.
+  - **GRU-lite gated state latch** (`node.mem_gater`): effective update rate `alpha * gater.value_gate`; holds exact state with zero decay across hundreds/thousands of ticks when closed.
+  - **Neuromodulated Hebbian fast-weights** (`nn.set_plasticity(true)`): optional sparse lifetime synaptic adaptation gated by a modulator node (`connection.modulator`). Plasticity magnitudes below `PLASTICITY_EPS` (`0.015`) are treated as static (`0.0`), crossover never contaminates static fitter edges, and pruning scrubs vestigial micro-plasticity.
+- **Two handlers**: `NeatIntermittent` (generation-based with species elitism, parsimony, and stagnation handling) and `NeatContinous` (real-time ecosystem evolution with `offspring`, `offspring_with`, `offspring_asexual`, `assign_fixed_species`, `register_new_species`, `species_distance_to_rep`, and `remove`).
+- **Pruning (switchable)** and **Expandable I/O topology**.
 
-## How to use it?
-Create large amount of agents, each with each own neural networks. Let simulation run ( or whatever you are using it for ) and after set amount of time choose best of them to be parents of next generation (intermittent mode).
-Alternatively, you can make agents spawn children after, for example, surviving and getting set amount of points, which nature depends on use case (continous mode).
-
-Next generation should be created by crossing two parents, depending on the mode it looks slightly different, but at least one parent is choosed based on fitness probabillity distribution inside of species.
-
-Inserting saved network into ongoing neat is something that I'm working on. At the moment it isn't possible due to different innovation numbers.
-
-If docs aren't enough, or you have any feature request, feel free to reach out directly to me.
-
-## Infinite length evolution 
-By gradually including harder to utilise inputs networks can learn complex enviroments with relatively small agents amount. One possible downside to that approach is long training time, which could result in excessive network size. However thanks to pruning ability, size can be kept at minimum at all times, no matter training length.
-
-Here you have example project that uses it to train "cars" ride along random track: <https://github.com/HVisMyLife/neat_race>.
-
-There is also ecosystem simulation that uses continous variant, but it's currently deep in development hell: <https://github.com/HVisMyLife/sectarii>
-
-## Exaple usage:
+## Example usage:
 
 ```rust
     #[cfg(feature = "visu")]
@@ -61,11 +42,11 @@ There is also ecosystem simulation that uses continous variant, but it's current
             &[ActFunc::HyperbolicTangent, ActFunc::SELU, ActFunc::Sigmoid] );
         nn.set_chances(&[0, 20, 5, 10, 3, 0, 0, 0]);
         let mut handler = NeatIntermittent::new(&nn, size, 5);
-        fs::create_dir("out");
+        let _ = fs::create_dir("out");
     
         handler.species_amount = 2;
     
-        handler.agents.iter_mut().enumerate().for_each(|(_,a)| a.fitness = 100. );
+        handler.agents.iter_mut().for_each(|a| a.fitness = 100. );
         handler.forward(&vec![vec![1.;2]; size]);
         handler.add_input();
         handler.add_output(&ActFunc::HyperbolicTangent);
@@ -90,7 +71,7 @@ There is also ecosystem simulation that uses continous variant, but it's current
         for i in 0..gens {
             handler.speciate();
             handler.mutate(None);
-            handler.forward(&vec![vec![1.;8]; handler.agents.len()]);
+            handler.forward(&vec![vec![1.;3]; handler.agents.len()]);
             println!("r:{}", i)
         }
     
@@ -105,15 +86,20 @@ There is also ecosystem simulation that uses continous variant, but it's current
 
 ```
 
-Possible mutations it's order, and default chances:
+Possible mutations, order, and default chances (`MUTATION_COUNT = 13`):
 
-* 200 => modify one of connections weight,
-* 20 => add new random connection,
-* 5 => add new random node,
-* 10 => add gating node to connection,
-* 3 => romove gating node from connection,
-* 0 => connection_enable,
-* 0 => connection_disable,
-* 0 => change one of nodes activation function,
+0. `200` => modify a connection's weight
+1. `20`  => add new random connection
+2. `5`   => add new random node (split active connection)
+3. `10`  => add gating node to connection
+4. `3`   => remove gating node from connection
+5. `0`   => enable disabled connection
+6. `0`   => disable active connection
+7. `4`   => change hidden node's activation function
+8. `15`  => mutate node leak rate `alpha` (when `recurrence == true`)
+9. `8`   => add memory latch gater `mem_gater` (when `recurrence == true`)
+10. `2`  => remove `mem_gater` (when `recurrence == true`)
+11. `0`  => mutate connection Hebbian plasticity (auto-enabled as `8` by `set_plasticity(true)`, sparse ~15-25%)
+12. `0`  => mutate connection neuromodulator (auto-enabled as `6` by `set_plasticity(true)`, prefers already-plastic edges)
 
-Struct NN supports serialization and deserialization through serde.
+Struct `NN` supports serialization and deserialization through `serde`.
