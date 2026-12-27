@@ -10,11 +10,11 @@ mod visu;
 
 pub use connection::Connection;
 pub use layout::{
-    BezierCurve, ControlLink, LayoutEdge, LayoutNode, NetworkLayout, RgbaColor, SelfLoopArc,
-    VISUAL_LEGEND, VisualGraph, VisualNode, chop_dashed_2d, chop_polyline_dashed_2d,
+    BezierCurve, ControlKind, ControlLink, LayoutEdge, LayoutNode, NetworkLayout, RgbaColor,
+    SelfLoopArc, VISUAL_LEGEND, VisualGraph, VisualNode, chop_dashed_2d, chop_polyline_dashed_2d,
 };
 pub use neat::{NeatContinous, NeatIntermittent, Species};
-pub use nn::{MUTATION_COUNT, NN, PLASTICITY_EPS};
+pub use nn::{MUTATION_COUNT, NN, PLASTICITY_EPS, TopologyStats};
 pub use node::{ActFunc, Genre, Node, NodeKey};
 #[cfg(feature = "visu")]
 pub use visu::visu;
@@ -369,5 +369,196 @@ mod tests {
         assert_eq!(neat.agents[&child].species, 3);
         assert_eq!(neat.species_table[&1].size, 2);
         assert_eq!(neat.species_table[&3].size, 1);
+    }
+
+    #[test]
+    fn test_expand_io_preserves_legacy_circuit() {
+        // Legacy 16 -> 5 layout with size_free = (0, 0), outputs at 17..=21, and a colliding hidden node at 25.
+        let mut legacy = NN::new(
+            16,
+            5,
+            Some((0, 0)),
+            true,
+            0.65,
+            ActFunc::HyperbolicTangent,
+            &[ActFunc::HyperbolicTangent, ActFunc::Identity],
+        );
+        let h_key = NodeKey::new(25, 0);
+        legacy
+            .nodes
+            .push((h_key, Node::new_with_alpha(Genre::Hidden, &ActFunc::HyperbolicTangent, 0.45)));
+        legacy.nodes.sort_by_key(|(k, _)| *k);
+
+        let mut c1 = Connection::new(NodeKey::new(1, 0), h_key, false);
+        c1.assign_weight(1.7);
+        c1.gater = Some(NodeKey::new(2, 0));
+        c1.plasticity = 0.25;
+        c1.modulator = Some(NodeKey::new(3, 0));
+        let mut c2 = Connection::new(h_key, NodeKey::new(17, 0), false);
+        c2.assign_weight(-1.4);
+        let mut c3 = Connection::new(NodeKey::new(0, 0), NodeKey::new(19, 0), false);
+        c3.assign_weight(0.8);
+        let mut c4 = Connection::new(NodeKey::new(4, 0), NodeKey::new(21, 0), false);
+        c4.assign_weight(1.1);
+        legacy.connections = vec![(40, c1), (41, c2), (42, c3), (43, c4)];
+        legacy.get_node_mut(&NodeKey::new(17, 0)).unwrap().mem_gater = Some(NodeKey::new(5, 0));
+        legacy.sort_layers();
+        legacy.compile();
+
+        let mut expanded = legacy.clone();
+        expanded.expand_io(22, 7, (4, 4), &ActFunc::HyperbolicTangent);
+
+        assert_eq!(expanded.size, (23, 7));
+        assert_eq!(expanded.size_free, (4, 4));
+        assert_eq!(expanded.get_outputs().len(), 7);
+        // Ensure no hidden node stayed inside the new I/O reserved range [0, 38)
+        for (k, n) in &expanded.nodes {
+            if n.genre == Genre::Hidden {
+                assert!(k.sconn >= 38, "hidden node {k:?} still collides with expanded I/O range");
+            }
+        }
+
+        let in16: [f32; 16] = [
+            0.7, 0.3, -0.4, 0.2, 0.8, -0.6, 0.5, 0.1, -0.2, 0.4, 0.9, -0.3, 0.2, 0.6, -0.5, 0.1,
+        ];
+        let mut in22 = [0.0f32; 22];
+        in22[..16].copy_from_slice(&in16);
+
+        for tick in 0..3 {
+            let o_old = legacy.process_network(&in16).clone();
+            let o_new = expanded.process_network(&in22).clone();
+            for i in 0..5 {
+                assert!(
+                    (o_old[i] - o_new[i]).abs() < 1e-6,
+                    "tick {tick} output[{i}] diverged: {} vs {}",
+                    o_old[i],
+                    o_new[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_optimize_structure_and_auto_prune_preserve_active_circuits() {
+        let mut nn = NN::new(
+            4,
+            2,
+            Some((0, 0)),
+            true,
+            0.5,
+            ActFunc::HyperbolicTangent,
+            &[ActFunc::HyperbolicTangent, ActFunc::Identity],
+        );
+        nn.set_plasticity(true);
+
+        let in1 = NodeKey::new(1, 0);
+        let in2 = NodeKey::new(2, 0);
+        let in3 = NodeKey::new(3, 0);
+        let in4 = NodeKey::new(4, 0);
+        let out0 = NodeKey::new(5, 0);
+        let out1 = NodeKey::new(6, 0);
+
+        let h_relay1 = NodeKey::new(40, 0);
+        let h_relay2 = NodeKey::new(41, 0);
+        let h_dead = NodeKey::new(42, 0);
+        let h_gate = NodeKey::new(43, 0);
+        let h_mod = NodeKey::new(44, 0);
+        let h_rec = NodeKey::new(45, 0);
+
+        nn.nodes.push((h_relay1, Node::new(Genre::Hidden, &ActFunc::Identity)));
+        nn.nodes.push((h_relay2, Node::new(Genre::Hidden, &ActFunc::Identity)));
+        nn.nodes.push((h_dead, Node::new(Genre::Hidden, &ActFunc::HyperbolicTangent)));
+        nn.nodes.push((h_gate, Node::new(Genre::Hidden, &ActFunc::HyperbolicTangent)));
+        nn.nodes.push((h_mod, Node::new(Genre::Hidden, &ActFunc::HyperbolicTangent)));
+        nn.nodes.push((h_rec, Node::new(Genre::Hidden, &ActFunc::HyperbolicTangent)));
+        nn.nodes.sort_by_key(|(k, _)| *k);
+
+        let mk_c = |from, to, w, active, rec| {
+            let mut c = Connection::new(from, to, rec);
+            c.assign_weight(w);
+            c.active = active;
+            c
+        };
+
+        // 1. Identity relay chain: in1 -> h_relay1 (1.5) -> h_relay2 (0.8) -> out0 (1.0) => eff weight 1.2
+        // 2. Disabled fossil connection
+        // 3. Dead-end hidden node in2 -> h_dead (no outgoing edge)
+        // 4. Recurrent connection targeting raw Input pin with no outgoing path (in2 -> in3, wait in3 unused)
+        // 5. Active gated + modulated + recurrent circuit driving out1
+        let mut c_mod_edge = mk_c(in2, out1, 1.1, true, false);
+        c_mod_edge.gater = Some(h_gate);
+        c_mod_edge.plasticity = 0.25;
+        c_mod_edge.modulator = Some(h_mod);
+
+        nn.connections = vec![
+            (10, mk_c(in1, h_relay1, 1.5, true, false)),
+            (11, mk_c(h_relay1, h_relay2, 0.8, true, false)),
+            (12, mk_c(h_relay2, out0, 1.0, true, false)),
+            (13, mk_c(in1, out0, 2.0, false, false)),       // fossil disabled
+            (14, mk_c(in2, h_dead, 1.4, true, false)),       // dead-end branch
+            (15, mk_c(h_rec, in3, 0.9, true, true)),         // dead -> Input recurrent
+            (16, mk_c(in4, h_gate, 0.9, true, false)),       // gate provider
+            (17, mk_c(in4, h_mod, -0.7, true, false)),       // modulator provider
+            (18, mk_c(in2, h_rec, 0.6, true, true)),         // recurrent state node
+            (19, mk_c(h_rec, out1, 0.5, true, false)),       // recurrent path to out1
+            (20, c_mod_edge),                                // gated + modulated edge
+        ];
+        nn.connections.sort_by_key(|(id, _)| *id);
+        nn.sort_layers();
+        nn.compile();
+
+        let test_in = [0.6, -0.4, 0.2, 0.8];
+        let mut before = nn.clone();
+        before.reset_state();
+        let o_before = before.process_network(&test_in).clone();
+
+        let mut opt = nn.clone();
+        let mut safety = 0;
+        let mut next_id = 100usize;
+        while let Some(_repl) = opt.optimize_structure(0.015) {
+            opt.correct_keys(next_id, 0);
+            next_id += 1;
+            opt.compile();
+            safety += 1;
+            assert!(safety < 10, "relay collapse loop did not terminate");
+        }
+        // Final cleanup pass after key correction
+        let _ = opt.optimize_structure(0.015);
+        opt.reset_state();
+        let o_after = opt.process_network(&test_in).clone();
+
+        let stats = opt.topology_stats();
+        assert_eq!(stats.disabled_conns, 0, "disabled fossils must be removed");
+        assert!(opt.get_node(&h_dead).is_none(), "dead-end hidden node must be pruned");
+        assert!(opt.get_node(&h_relay1).is_none(), "identity relay 1 must collapse");
+        assert!(opt.get_node(&h_relay2).is_none(), "identity relay 2 must collapse");
+        assert!(opt.get_node(&h_gate).is_some(), "active gater node must be preserved");
+        assert!(opt.get_node(&h_mod).is_some(), "active modulator node must be preserved");
+        assert!(opt.get_node(&h_rec).is_some(), "active recurrent node must be preserved");
+        assert!(
+            !opt.connections.iter().any(|(_, c)| c.to == in3),
+            "dead recurrent edge targeting Input pin must be pruned"
+        );
+        assert!(
+            (o_before[0] - o_after[0]).abs() < 1e-4 && (o_before[1] - o_after[1]).abs() < 1e-4,
+            "optimize_structure changed network output: {o_before:?} vs {o_after:?}"
+        );
+
+        // Verify valid_rec_pair no longer allows targeting Genre::Input
+        let mut neat = NeatContinous::new(&opt, 4, 2);
+        neat.set_auto_prune(true, 0.25);
+        for _ in 0..80 {
+            neat.mutate(&0);
+        }
+        for (_, c) in &neat.agents[&0].connections {
+            if c.recurrent {
+                let to_genre = neat.agents[&0].get_node(&c.to).unwrap().genre;
+                assert_ne!(
+                    to_genre,
+                    Genre::Input,
+                    "new recurrent mutations must not target Genre::Input pins"
+                );
+            }
+        }
     }
 }

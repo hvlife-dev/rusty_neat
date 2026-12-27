@@ -16,6 +16,21 @@ pub const MUTATION_COUNT: usize = 13;
 /// Minimum absolute Hebbian plasticity magnitude considered active/plastic.
 pub const PLASTICITY_EPS: f32 = 0.015;
 
+/// Summary of a network's topology and active plasticity/memory features.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TopologyStats {
+    pub total_nodes: usize,
+    pub hidden_nodes: usize,
+    pub active_conns: usize,
+    pub disabled_conns: usize,
+    pub plastic_conns: usize,
+    pub modulated_conns: usize,
+    pub recurrent_conns: usize,
+    pub gated_conns: usize,
+    pub leaky_nodes: usize,
+    pub latch_nodes: usize,
+}
+
 #[derive(Clone, Default)]
 struct EvalNode {
     node_idx: u32,
@@ -316,6 +331,554 @@ impl NN {
         self.outputs.push(0.0);
         self.compiled.ready = false;
         true
+    }
+
+    /// Expands network I/O dimensions and reserved free space losslessly, remapping existing
+    /// output keys and any colliding hidden node keys so all evolved circuits stay intact.
+    pub fn expand_io(
+        &mut self,
+        target_inputs: usize,
+        target_outputs: usize,
+        free_space: (usize, usize),
+        out_func: &ActFunc,
+    ) {
+        let want_in = target_inputs + 1; // includes bias node 0
+        let final_in = self.size.0.max(want_in);
+        let final_out = self.size.1.max(target_outputs);
+        let final_free = (
+            self.size_free.0.max(free_space.0),
+            self.size_free.1.max(free_space.1),
+        );
+        if (final_in, final_out) == self.size && final_free == self.size_free {
+            return;
+        }
+
+        let old_out_start = self.size.0 + self.size_free.0;
+        let new_out_start = final_in + final_free.0;
+        let io_ceiling = new_out_start + final_out + final_free.1;
+
+        let mut next_safe = self
+            .nodes
+            .iter()
+            .map(|(k, _)| k.sconn)
+            .max()
+            .unwrap_or(0)
+            .max(io_ceiling)
+            + 16;
+
+        let mut remap: std::collections::HashMap<NodeKey, NodeKey> =
+            std::collections::HashMap::new();
+        for &(k, ref node) in &self.nodes {
+            if node.genre == Genre::Output
+                && k.sconn >= old_out_start
+                && k.sconn < old_out_start + self.size.1
+                && new_out_start != old_out_start
+            {
+                remap.insert(
+                    k,
+                    NodeKey::new(new_out_start + (k.sconn - old_out_start), k.dup),
+                );
+            } else if node.genre == Genre::Hidden && k.sconn < io_ceiling {
+                remap.insert(k, NodeKey::new(next_safe, k.dup));
+                next_safe += 1;
+            }
+        }
+
+        if !remap.is_empty() {
+            let map_k = |k: NodeKey| -> NodeKey { remap.get(&k).copied().unwrap_or(k) };
+            for (k, node) in &mut self.nodes {
+                *k = map_k(*k);
+                node.mem_gater = node.mem_gater.map(map_k);
+            }
+            for (_, c) in &mut self.connections {
+                c.from = map_k(c.from);
+                c.to = map_k(c.to);
+                c.gater = c.gater.map(map_k);
+                c.modulator = c.modulator.map(map_k);
+            }
+            for layer in &mut self.layer_order {
+                for k in layer {
+                    *k = map_k(*k);
+                }
+            }
+            for k in &mut self.idle {
+                *k = map_k(*k);
+            }
+        }
+
+        self.nodes.sort_by_key(|(k, _)| *k);
+        for i in self.size.0..final_in {
+            self.insert_node_sorted(NodeKey::new(i, 0), Node::new(Genre::Input, &ActFunc::None));
+        }
+        for i in self.size.1..final_out {
+            self.insert_node_sorted(
+                NodeKey::new(new_out_start + i, 0),
+                Node::new(Genre::Output, out_func),
+            );
+        }
+
+        self.size = (final_in, final_out);
+        self.size_free = final_free;
+        self.outputs.resize(final_out, 0.0);
+        self.sort_layers();
+        self.compile();
+    }
+
+    /// Zeros vestigial Hebbian plasticity below `PLASTICITY_EPS` and clears its modulator.
+    pub fn scrub_micro_plasticity(&mut self) {
+        for (_, c) in &mut self.connections {
+            if c.plasticity.abs() < PLASTICITY_EPS {
+                c.plasticity = 0.0;
+                c.modulator = None;
+            }
+        }
+    }
+
+    /// Returns `(hidden_nodes, active_eval_conns)` in O(1) when compiled.
+    #[inline]
+    pub fn complexity_counts(&self) -> (usize, usize) {
+        let hidden = self.nodes.len().saturating_sub(self.size.0 + self.size.1);
+        let conns = if self.compiled.ready {
+            self.compiled.eval_conns.len()
+        } else {
+            self.connections.iter().filter(|(_, c)| c.active).count()
+        };
+        (hidden, conns)
+    }
+
+    /// Collects topology and memory/plasticity counts for inspection UIs and diagnostics.
+    pub fn topology_stats(&self) -> TopologyStats {
+        let mut s = TopologyStats {
+            total_nodes: self.nodes.len(),
+            hidden_nodes: self.nodes.len().saturating_sub(self.size.0 + self.size.1),
+            ..Default::default()
+        };
+        for (_, n) in &self.nodes {
+            if n.genre != Genre::Input && n.alpha < 0.99 {
+                s.leaky_nodes += 1;
+            }
+            if n.mem_gater.is_some() {
+                s.latch_nodes += 1;
+            }
+        }
+        for (_, c) in &self.connections {
+            if !c.active {
+                s.disabled_conns += 1;
+                continue;
+            }
+            s.active_conns += 1;
+            if c.plasticity.abs() >= PLASTICITY_EPS {
+                s.plastic_conns += 1;
+                if c.modulator.is_some() {
+                    s.modulated_conns += 1;
+                }
+            }
+            if c.recurrent {
+                s.recurrent_conns += 1;
+            }
+            if c.gater.is_some() {
+                s.gated_conns += 1;
+            }
+        }
+        s
+    }
+
+    /// Lossless / near-lossless structural optimizer with no ceiling on network growth.
+    /// Removes micro-plasticity noise, disabled fossils, tiny non-plastic synapses,
+    /// unreachable or dead-end branches, and pure linear `Identity` relay nodes.
+    /// Returns `Some(connection)` if a bypass edge was inserted with temporary ID `usize::MAX`.
+    pub fn optimize_structure(&mut self, weight_eps: f32) -> Option<Connection> {
+        let mut changed = false;
+        let rec_enabled = self.recurrence.0;
+        let plast_enabled = self.plasticity;
+
+        // 1. Scrub micro-plasticity noise
+        for (_, c) in &mut self.connections {
+            if c.plasticity.abs() > 0.0 && c.plasticity.abs() < PLASTICITY_EPS {
+                c.plasticity = 0.0;
+                c.modulator = None;
+                changed = true;
+            } else if c.plasticity.abs() < PLASTICITY_EPS && c.modulator.is_some() {
+                c.modulator = None;
+                changed = true;
+            }
+        }
+
+        // 2. Drop disabled fossils and near-zero non-plastic edges
+        let before_conns = self.connections.len();
+        self.connections.retain(|(_, c)| {
+            c.active
+                && (c.plasticity.abs() >= PLASTICITY_EPS || c.weight.abs() >= weight_eps)
+        });
+        if self.connections.len() != before_conns {
+            changed = true;
+        }
+
+        // 3. Forward reachability from Input/Bias nodes + backward usefulness from Output nodes
+        let n = self.nodes.len();
+        if n > 0 {
+            let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
+            let mut incoming: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for (ci, (_, c)) in self.connections.iter().enumerate() {
+                if c.recurrent && !rec_enabled {
+                    continue;
+                }
+                if let (Some(fi), Some(ti)) = (self.node_index(&c.from), self.node_index(&c.to)) {
+                    outgoing[fi].push(ci);
+                    incoming[ti].push(ci);
+                }
+            }
+
+            let mut fwd = vec![false; n];
+            let mut stack = Vec::new();
+            for (idx, (_, node)) in self.nodes.iter().enumerate() {
+                if node.genre == Genre::Input {
+                    fwd[idx] = true;
+                    stack.push(idx);
+                }
+            }
+            while let Some(u) = stack.pop() {
+                for &ci in &outgoing[u] {
+                    if let Some(ti) = self.node_index(&self.connections[ci].1.to)
+                        && !fwd[ti]
+                    {
+                        fwd[ti] = true;
+                        stack.push(ti);
+                    }
+                }
+            }
+
+            let mut bwd = vec![false; n];
+            let mut conn_useful = vec![false; self.connections.len()];
+            stack.clear();
+            for (idx, (_, node)) in self.nodes.iter().enumerate() {
+                if node.genre == Genre::Output {
+                    bwd[idx] = true;
+                    stack.push(idx);
+                }
+            }
+            while let Some(u) = stack.pop() {
+                if rec_enabled
+                    && let Some(mg) = self.nodes[u].1.mem_gater
+                    && let Some(mi) = self.node_index(&mg)
+                    && !bwd[mi]
+                {
+                    bwd[mi] = true;
+                    stack.push(mi);
+                }
+                for &ci in &incoming[u] {
+                    let c = &self.connections[ci].1;
+                    let Some(fi) = self.node_index(&c.from) else {
+                        continue;
+                    };
+                    if !fwd[fi] {
+                        continue;
+                    }
+                    conn_useful[ci] = true;
+                    if !bwd[fi] {
+                        bwd[fi] = true;
+                        stack.push(fi);
+                    }
+                    if let Some(gk) = c.gater
+                        && let Some(gi) = self.node_index(&gk)
+                        && !bwd[gi]
+                    {
+                        bwd[gi] = true;
+                        stack.push(gi);
+                    }
+                    if plast_enabled
+                        && c.plasticity.abs() >= PLASTICITY_EPS
+                        && let Some(mk) = c.modulator
+                        && let Some(mi) = self.node_index(&mk)
+                        && !bwd[mi]
+                    {
+                        bwd[mi] = true;
+                        stack.push(mi);
+                    }
+                }
+            }
+
+            let mut keep_node = vec![false; n];
+            for (idx, (_, node)) in self.nodes.iter().enumerate() {
+                keep_node[idx] = node.genre != Genre::Hidden || (fwd[idx] && bwd[idx]);
+            }
+
+            let mut ci = 0usize;
+            self.connections.retain(|_| {
+                let k = conn_useful[ci];
+                ci += 1;
+                k
+            });
+            if self.connections.len() != conn_useful.len() {
+                changed = true;
+            }
+
+            let mut ni = 0usize;
+            let mut removed_any_node = false;
+            self.nodes.retain(|_| {
+                let k = keep_node[ni];
+                if !k {
+                    removed_any_node = true;
+                }
+                ni += 1;
+                k
+            });
+            if removed_any_node {
+                changed = true;
+                self.scrub_dangling_node_refs();
+            }
+        }
+
+        // 4. Collapse pure linear Identity relay nodes
+        let mut out_replacement: Option<Connection> = None;
+        loop {
+            let mut collapsed = false;
+            let candidate = self.find_relay_candidate(true);
+            let Some((h_key, in_id, out_id)) = candidate else {
+                break;
+            };
+            let Some(c_in) = self.get_connection(in_id).cloned() else {
+                break;
+            };
+            let Some(c_out) = self.get_connection(out_id).cloned() else {
+                break;
+            };
+            let eff_w = (c_in.weight * c_out.weight).clamp(-9.9, 9.9);
+            if let Some((_, existing)) = self.connections.iter_mut().find(|(_, c)| {
+                c.active
+                    && c.from == c_in.from
+                    && c.to == c_out.to
+                    && !c.recurrent
+                    && c.gater.is_none()
+                    && c.plasticity.abs() < PLASTICITY_EPS
+            }) {
+                existing.assign_weight(existing.weight + eff_w);
+                self.remove_node_sorted(&h_key);
+                self.connections
+                    .retain(|(id, c)| *id != in_id && *id != out_id && c.from != h_key && c.to != h_key);
+                changed = true;
+                collapsed = true;
+            } else if !self.connections.iter().any(|(_, c)| {
+                c.from == c_in.from && c.to == c_out.to && !c.recurrent
+            }) {
+                self.remove_node_sorted(&h_key);
+                self.connections
+                    .retain(|(id, c)| *id != in_id && *id != out_id && c.from != h_key && c.to != h_key);
+                let mut replacement = Connection::new(c_in.from, c_out.to, false);
+                replacement.assign_weight(eff_w);
+                self.insert_conn_sorted(usize::MAX, replacement.clone());
+                out_replacement = Some(replacement);
+                changed = true;
+                break;
+            }
+            if !collapsed {
+                break;
+            }
+        }
+
+        if changed {
+            self.sort_layers();
+        }
+        out_replacement
+    }
+
+    fn scrub_dangling_node_refs(&mut self) {
+        let valid_keys: Vec<NodeKey> = self.nodes.iter().map(|(k, _)| *k).collect();
+        let exists = |k: NodeKey| valid_keys.binary_search(&k).is_ok();
+        for (_, c) in &mut self.connections {
+            if let Some(g) = c.gater
+                && !exists(g)
+            {
+                c.gater = None;
+            }
+            if let Some(m) = c.modulator
+                && !exists(m)
+            {
+                c.modulator = None;
+            }
+        }
+        for (_, n) in &mut self.nodes {
+            if let Some(mg) = n.mem_gater
+                && !exists(mg)
+            {
+                n.mem_gater = None;
+            }
+        }
+    }
+
+    fn find_relay_candidate(&self, strict_identity: bool) -> Option<(NodeKey, usize, usize)> {
+        let n = self.nodes.len();
+        let mut in_edges: Vec<Vec<(usize, &Connection)>> = vec![Vec::new(); n];
+        let mut out_edges: Vec<Vec<(usize, &Connection)>> = vec![Vec::new(); n];
+        let mut is_ctrl_ref = vec![false; n];
+
+        for (_, node) in &self.nodes {
+            if let Some(mg) = node.mem_gater
+                && let Some(mi) = self.node_index(&mg)
+            {
+                is_ctrl_ref[mi] = true;
+            }
+        }
+        for &(id, ref c) in &self.connections {
+            if let Some(gk) = c.gater
+                && let Some(gi) = self.node_index(&gk)
+            {
+                is_ctrl_ref[gi] = true;
+            }
+            if let Some(mk) = c.modulator
+                && let Some(mi) = self.node_index(&mk)
+            {
+                is_ctrl_ref[mi] = true;
+            }
+            if !c.active || c.from == c.to {
+                continue;
+            }
+            if let (Some(fi), Some(ti)) = (self.node_index(&c.from), self.node_index(&c.to)) {
+                out_edges[fi].push((id, c));
+                in_edges[ti].push((id, c));
+            }
+        }
+
+        let rec_enabled = self.recurrence.0;
+        for (idx, &(h_key, ref node)) in self.nodes.iter().enumerate() {
+            if node.genre != Genre::Hidden || is_ctrl_ref[idx] {
+                continue;
+            }
+            if in_edges[idx].len() != 1 || out_edges[idx].len() != 1 {
+                continue;
+            }
+            let (in_id, c_in) = in_edges[idx][0];
+            let (out_id, c_out) = out_edges[idx][0];
+            if c_in.from == c_out.to {
+                continue;
+            }
+            if strict_identity {
+                if node.act_func != ActFunc::Identity {
+                    continue;
+                }
+                if rec_enabled && (node.alpha < 0.98 || node.mem_gater.is_some()) {
+                    continue;
+                }
+                if c_in.recurrent
+                    || c_out.recurrent
+                    || c_in.gater.is_some()
+                    || c_out.gater.is_some()
+                    || c_in.plasticity.abs() >= PLASTICITY_EPS
+                    || c_out.plasticity.abs() >= PLASTICITY_EPS
+                {
+                    continue;
+                }
+                if self.ff_reaches_without(c_out.to, c_in.from, h_key) {
+                    continue;
+                }
+            } else {
+                if node.alpha < 0.82 || node.mem_gater.is_some() {
+                    continue;
+                }
+                if c_in.recurrent && c_out.recurrent {
+                    continue;
+                }
+                let is_rec = c_in.recurrent || c_out.recurrent;
+                if !is_rec && self.ff_reaches_without(c_out.to, c_in.from, h_key) {
+                    continue;
+                }
+                if c_in.gater.is_some()
+                    || c_out.gater.is_some()
+                    || c_in.plasticity.abs() >= PLASTICITY_EPS
+                    || c_out.plasticity.abs() >= PLASTICITY_EPS
+                {
+                    continue;
+                }
+            }
+            return Some((h_key, in_id, out_id));
+        }
+        None
+    }
+
+    /// Organic continuous optimization step: always removes dead/fossil/linear-relay bloat,
+    /// and with probability `prob` trims one weak redundant edge or collapses one memoryless relay.
+    pub fn auto_prune_step(&mut self, prob: f32) -> Option<Connection> {
+        let opt = self.optimize_structure(0.015);
+        if opt.is_some() {
+            return opt;
+        }
+        let mut rng = rand::rng();
+        if !rng.random_bool(prob.clamp(0.0, 1.0) as f64) {
+            return None;
+        }
+
+        // 1. Prefer removing one weak redundant non-plastic edge
+        let n = self.nodes.len();
+        let mut in_deg = vec![0usize; n];
+        let mut out_deg = vec![0usize; n];
+        for (_, c) in &self.connections {
+            if c.active && c.from != c.to {
+                if let (Some(fi), Some(ti)) = (self.node_index(&c.from), self.node_index(&c.to)) {
+                    out_deg[fi] += 1;
+                    in_deg[ti] += 1;
+                }
+            }
+        }
+
+        let weak_edge = self
+            .connections
+            .iter()
+            .filter(|(_, c)| {
+                c.active
+                    && c.plasticity.abs() < PLASTICITY_EPS
+                    && c.weight.abs() < 0.18
+                    && c.from != c.to
+                    && self.node_index(&c.to).is_some_and(|ti| in_deg[ti] >= 2)
+                    && self
+                        .node_index(&c.from)
+                        .is_some_and(|fi| self.nodes[fi].1.genre == Genre::Input || out_deg[fi] >= 2)
+            })
+            .map(|(id, _)| *id)
+            .choose(&mut rng);
+
+        if let Some(id) = weak_edge {
+            self.remove_conn_sorted(id);
+            self.sort_layers();
+            return None;
+        }
+
+        // 2. Otherwise collapse one memoryless 1-in, 1-out hidden relay
+        if let Some((h_key, in_id, out_id)) = self.find_relay_candidate(false)
+            && let (Some(c_in), Some(c_out)) = (
+                self.get_connection(in_id).cloned(),
+                self.get_connection(out_id).cloned(),
+            )
+        {
+            let is_rec = c_in.recurrent || c_out.recurrent;
+            let eff_w = (c_in.weight * c_out.weight).clamp(-6.0, 6.0);
+            if let Some((_, existing)) = self.connections.iter_mut().find(|(_, c)| {
+                c.active
+                    && c.from == c_in.from
+                    && c.to == c_out.to
+                    && c.recurrent == is_rec
+                    && c.gater.is_none()
+                    && c.plasticity.abs() < PLASTICITY_EPS
+            }) {
+                existing.assign_weight((existing.weight + eff_w).clamp(-9.9, 9.9));
+                self.remove_node_sorted(&h_key);
+                self.connections
+                    .retain(|(id, c)| *id != in_id && *id != out_id && c.from != h_key && c.to != h_key);
+                self.sort_layers();
+                return None;
+            } else if !self.connections.iter().any(|(_, c)| {
+                c.from == c_in.from && c.to == c_out.to && c.recurrent == is_rec
+            }) {
+                self.remove_node_sorted(&h_key);
+                self.connections
+                    .retain(|(id, c)| *id != in_id && *id != out_id && c.from != h_key && c.to != h_key);
+                let mut replacement = Connection::new(c_in.from, c_out.to, is_rec);
+                replacement.assign_weight(eff_w);
+                self.insert_conn_sorted(usize::MAX, replacement.clone());
+                self.sort_layers();
+                return Some(replacement);
+            }
+        }
+        None
     }
 
     /// Cleans up network by removing inactive/zero-weight edges and merging identical connections.
@@ -881,7 +1444,11 @@ impl NN {
         let mut n_node = None;
         let mut structural = false;
 
-        if !self.pruning.0 {
+        let mut rng = rand::rng();
+        let do_prune = self.pruning.0
+            && rng.random_bool(self.pruning.1.clamp(0.15, 0.85) as f64);
+
+        if !do_prune {
             let mut weights = self.chances;
             if !self.recurrence.0 {
                 weights[8] = 0;
@@ -900,7 +1467,6 @@ impl NN {
                 return (None, None);
             }
 
-            let mut rng = rand::rng();
             let dist = WeightedIndex::new(&weights).unwrap();
             match dist.sample(&mut rng) {
                 0 => {
@@ -1049,38 +1615,26 @@ impl NN {
 
             if let (Some(tbd1), Some(tbd2)) = (tbd1, tbd2) {
                 let is_rec = tbd1.recurrent && tbd2.recurrent;
-                let avg_w = 0.5 * (tbd1.weight + tbd2.weight);
+                let bypass_w = (tbd1.weight * tbd2.weight).clamp(-6.0, 6.0);
                 if let Some((_, e_conn)) = self.connections.iter_mut().find(|(_, v)| {
                     v.from == tbd1.from && v.to == tbd2.to && v.recurrent == is_rec
                 }) {
                     if e_conn.active {
-                        e_conn.assign_weight(0.5 * (e_conn.weight + avg_w));
+                        e_conn.assign_weight(e_conn.weight + bypass_w);
                     } else {
                         e_conn.active = true;
-                        e_conn.assign_weight(avg_w);
+                        e_conn.assign_weight(bypass_w);
                     }
                 } else {
                     let mut replacement = Connection::new(tbd1.from, tbd2.to, is_rec);
-                    replacement.assign_weight(avg_w);
+                    replacement.assign_weight(bypass_w);
                     out = Some(replacement.clone());
                     self.insert_conn_sorted(usize::MAX, replacement);
                 }
             }
 
             // Scrub dangling references to deleted node
-            for (_, c) in &mut self.connections {
-                if c.gater == Some(key) {
-                    c.gater = None;
-                }
-                if c.modulator == Some(key) {
-                    c.modulator = None;
-                }
-            }
-            for (_, n) in &mut self.nodes {
-                if n.mem_gater == Some(key) {
-                    n.mem_gater = None;
-                }
-            }
+            self.scrub_dangling_node_refs();
         } else if !d_conn.is_empty() {
             let key = *d_conn.choose(&mut rng).unwrap();
             self.remove_conn_sorted(key);
@@ -1141,6 +1695,29 @@ impl NN {
 
     /// Returns whether `start_key` can reach `target_key` through active feedforward edges.
     fn ff_reaches(&self, start_key: NodeKey, target_key: NodeKey) -> bool {
+        self.ff_reaches_impl(start_key, target_key, None)
+    }
+
+    /// Returns whether `start_key` can reach `target_key` through active feedforward edges
+    /// without traversing `excluded`.
+    fn ff_reaches_without(
+        &self,
+        start_key: NodeKey,
+        target_key: NodeKey,
+        excluded: NodeKey,
+    ) -> bool {
+        if start_key == excluded || target_key == excluded {
+            return false;
+        }
+        self.ff_reaches_impl(start_key, target_key, Some(excluded))
+    }
+
+    fn ff_reaches_impl(
+        &self,
+        start_key: NodeKey,
+        target_key: NodeKey,
+        excluded: Option<NodeKey>,
+    ) -> bool {
         if start_key == target_key {
             return true;
         }
@@ -1151,6 +1728,7 @@ impl NN {
         let Some(target) = self.node_index(&target_key) else {
             return false;
         };
+        let excl_idx = excluded.and_then(|k| self.node_index(&k));
 
         let mut visited = vec![false; n];
         let mut stack = vec![start];
@@ -1160,6 +1738,9 @@ impl NN {
             for (_, c) in &self.connections {
                 if c.active && !c.recurrent && c.from == cur_key {
                     if let Some(nxt) = self.node_index(&c.to) {
+                        if excl_idx == Some(nxt) {
+                            continue;
+                        }
                         if nxt == target {
                             return true;
                         }
@@ -1194,6 +1775,7 @@ impl NN {
     #[inline]
     fn valid_rec_pair(&self, from_genre: Genre, to_key: NodeKey, to_genre: Genre, from_key: NodeKey) -> bool {
         to_key != NodeKey::new(0, 0)
+            && to_genre != Genre::Input
             && !(from_genre == Genre::Input && to_genre == Genre::Input)
             && !self.has_connection(from_key, to_key, true)
     }

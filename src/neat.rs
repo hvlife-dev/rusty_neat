@@ -71,6 +71,8 @@ pub struct NeatContinous {
     pub species_amount: usize,
     /// Map of all non-empty species.
     pub species_table: FxHashMap<usize, Species>,
+    /// Automatic organic bloat removal `(enabled, probability_per_mutation)` with no hard size cap.
+    pub auto_prune: (bool, f32),
     next_agent_id: usize,
 }
 
@@ -103,6 +105,7 @@ impl NeatContinous {
             species_threshold: 3.0,
             species_amount: species_amount.max(1),
             species_table: FxHashMap::default(),
+            auto_prune: (true, 0.14),
             next_agent_id: size,
         };
 
@@ -282,6 +285,28 @@ impl NeatContinous {
         child_key
     }
 
+    /// Enables or disables automatic organic optimization during mutations.
+    pub fn set_auto_prune(&mut self, enabled: bool, prob: f32) {
+        self.auto_prune = (enabled, prob.clamp(0.0, 1.0));
+    }
+
+    /// Runs lossless/near-lossless structural optimization on a single agent and registers
+    /// any newly created bypass innovation ID.
+    pub fn optimize_agent(&mut self, key: &usize) {
+        let Some(agent) = self.agents.get_mut(key) else {
+            return;
+        };
+        let repl = agent.optimize_structure(0.015);
+        if repl.is_some() {
+            let (count, id0, id1) = self.register_innovations(repl, None);
+            if count > 0 {
+                let agent = self.agents.get_mut(key).unwrap();
+                assert_eq!(agent.correct_keys(id0, id1), count);
+                agent.compile();
+            }
+        }
+    }
+
     /// Mutates agent and corrects innovation numbers (if needed).
     pub fn mutate(&mut self, key: &usize) {
         let (n_conn, n_node) = {
@@ -293,6 +318,21 @@ impl NeatContinous {
             let agent = self.agents.get_mut(key).unwrap();
             assert_eq!(agent.correct_keys(id0, id1), count);
             agent.compile();
+        }
+        if self.auto_prune.0 && !self.agents[key].get_pruning().0 {
+            let prob = self.auto_prune.1;
+            let repl = {
+                let agent = self.agents.get_mut(key).unwrap();
+                agent.auto_prune_step(prob)
+            };
+            if repl.is_some() {
+                let (pcount, pid0, pid1) = self.register_innovations(repl, None);
+                if pcount > 0 {
+                    let agent = self.agents.get_mut(key).unwrap();
+                    assert_eq!(agent.correct_keys(pid0, pid1), pcount);
+                    agent.compile();
+                }
+            }
         }
     }
 
@@ -552,7 +592,10 @@ impl NeatContinous {
     }
 
     /// Removes agents that do not have an input vector.
-    pub fn check_integrity<S: BuildHasher>(&mut self, inputs: &HashMap<usize, Vec<f32>, S>) {
+    pub fn check_integrity<V: AsRef<[f32]>, S: BuildHasher>(
+        &mut self,
+        inputs: &HashMap<usize, V, S>,
+    ) {
         if inputs.len() == self.agents.len() && self.agents.keys().all(|k| inputs.contains_key(k))
         {
             return;
@@ -569,11 +612,14 @@ impl NeatContinous {
     }
 
     /// Takes inputs for each agent and runs them in parallel.
-    pub fn forward<S: BuildHasher + Sync>(&mut self, inputs: &HashMap<usize, Vec<f32>, S>) {
+    pub fn forward<V: AsRef<[f32]> + Sync, S: BuildHasher + Sync>(
+        &mut self,
+        inputs: &HashMap<usize, V, S>,
+    ) {
         self.agents.par_iter_mut().for_each(|(k, a)| {
             if a.active {
                 if let Some(inp) = inputs.get(k) {
-                    a.process_network(inp);
+                    a.process_network(inp.as_ref());
                 }
             }
         });

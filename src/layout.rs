@@ -66,9 +66,20 @@ pub struct NetworkLayout {
     pub max_layer_size: usize,
 }
 
+/// Semantic kind of a control link (latch, connection gater, or Hebbian modulator).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlKind {
+    MemLatch,
+    ConnGate,
+    Modulator,
+}
+
 /// Sampled quadratic Bezier curve ready for direct rendering in SVG or UI painters.
 #[derive(Clone, Debug)]
 pub struct BezierCurve {
+    pub edge_id: usize,
+    pub from: NodeKey,
+    pub to: NodeKey,
     pub p0: (f32, f32),
     pub ctrl: (f32, f32),
     pub p1: (f32, f32),
@@ -81,6 +92,9 @@ pub struct BezierCurve {
 /// Self-loop arc perched above a node.
 #[derive(Clone, Debug)]
 pub struct SelfLoopArc {
+    pub edge_id: usize,
+    pub from: NodeKey,
+    pub to: NodeKey,
     pub node_pos: (f32, f32),
     pub width: f32,
     pub color: RgbaColor,
@@ -90,6 +104,10 @@ pub struct SelfLoopArc {
 /// Modulation / memory-latch control link from a source node to a target node or edge midpoint.
 #[derive(Clone, Debug)]
 pub struct ControlLink {
+    pub kind: ControlKind,
+    pub from_key: NodeKey,
+    pub target_node: Option<NodeKey>,
+    pub target_edge: Option<usize>,
     pub from: (f32, f32),
     pub to: (f32, f32),
     pub color: RgbaColor,
@@ -135,6 +153,7 @@ pub struct VisualGraph {
     pub self_loops: Vec<SelfLoopArc>,
     pub control_links: Vec<ControlLink>,
     pub nodes: Vec<VisualNode>,
+    pub edges: Vec<LayoutEdge>,
     pub legend: &'static [(RgbaColor, &'static str)],
     pub layer_count: usize,
     pub max_layer_size: usize,
@@ -354,8 +373,12 @@ impl NN {
         let mut control_links = Vec::new();
 
         for node in &layout.nodes {
-            if let Some((_, gp)) = node.mem_gater {
+            if let Some((gk, gp)) = node.mem_gater {
                 control_links.push(ControlLink {
+                    kind: ControlKind::MemLatch,
+                    from_key: gk,
+                    target_node: Some(node.key),
+                    target_edge: None,
                     from: gp,
                     to: (node.x, node.y),
                     color: RgbaColor(255, 205, 40, 205),
@@ -389,6 +412,9 @@ impl NN {
 
             if edge.is_self_loop {
                 self_loops.push(SelfLoopArc {
+                    edge_id: edge.id,
+                    from: edge.from,
+                    to: edge.to,
                     node_pos: edge.from_pos,
                     width,
                     color,
@@ -408,6 +434,9 @@ impl NN {
                     ));
                 }
                 curves.push(BezierCurve {
+                    edge_id: edge.id,
+                    from: edge.from,
+                    to: edge.to,
                     p0,
                     ctrl: pc,
                     p1,
@@ -427,16 +456,24 @@ impl NN {
                 )
             };
 
-            if let Some((_, gp)) = edge.gater {
+            if let Some((gk, gp)) = edge.gater {
                 control_links.push(ControlLink {
+                    kind: ControlKind::ConnGate,
+                    from_key: gk,
+                    target_node: None,
+                    target_edge: Some(edge.id),
                     from: gp,
                     to: mid,
                     color: RgbaColor(68, 226, 112, 210),
                     dot_radius: 2.8,
                 });
             }
-            if let Some((_, mp)) = edge.modulator {
+            if let Some((mk, mp)) = edge.modulator {
                 control_links.push(ControlLink {
+                    kind: ControlKind::Modulator,
+                    from_key: mk,
+                    target_node: None,
+                    target_edge: Some(edge.id),
                     from: mp,
                     to: mid,
                     color: RgbaColor(244, 92, 214, 210),
@@ -505,6 +542,7 @@ impl NN {
             self_loops,
             control_links,
             nodes,
+            edges: layout.edges,
             legend: VISUAL_LEGEND,
             layer_count: layout.layer_count,
             max_layer_size: layout.max_layer_size,
